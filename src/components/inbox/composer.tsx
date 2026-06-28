@@ -26,6 +26,7 @@ export function Composer({ conversationId, disabled = false }: ComposerProps) {
       await sendMessage({ conversationId, body });
       setBody("");
       textareaRef.current?.focus();
+      toast.success("Message sent");
     } catch {
       toast.error("Failed to send message");
     } finally {
@@ -55,6 +56,7 @@ export function Composer({ conversationId, disabled = false }: ComposerProps) {
           onKeyDown={handleKeyDown}
           placeholder={disabled ? "Conversation is closed" : "Reply… (Enter to send, Shift+Enter for newline)"}
           disabled={disabled || sending}
+          maxLength={1000}
           rows={3}
           className="flex-1 resize-none border-2 border-border bg-background px-3 py-2 text-sm focus:outline-none focus:border-foreground transition-colors disabled:cursor-not-allowed disabled:opacity-50"
         />
