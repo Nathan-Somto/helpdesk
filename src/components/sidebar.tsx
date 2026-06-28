@@ -15,7 +15,9 @@ import {
   ChevronRight,
   Lock,
 } from "lucide-react";
-import { OrganizationSwitcher, UserButton } from "@clerk/nextjs";
+import { OrganizationSwitcher, UserButton, useOrganization } from "@clerk/nextjs";
+import { useQuery } from "convex/react";
+import { api } from "../../convex/_generated/api";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { useGate } from "@/hooks/use-gate";
@@ -51,6 +53,12 @@ const SIDEBAR_KEY = "helpdesk:sidebar:collapsed";
 export function Sidebar() {
   const [collapsed, setCollapsed] = useState(false);
   const pathname = usePathname();
+  const { organization } = useOrganization();
+  const unreadCount =
+    useQuery(
+      api.inbox.getUnreadCount,
+      organization ? { clerkOrgId: organization.id } : "skip",
+    ) ?? 0;
 
   useEffect(() => {
     const stored = localStorage.getItem(SIDEBAR_KEY);
@@ -103,6 +111,7 @@ export function Sidebar() {
               {...item}
               collapsed={collapsed}
               active={pathname.startsWith(item.href)}
+              badge={item.feature === "inbox" && unreadCount > 0 ? unreadCount : undefined}
             />
           ))}
         </nav>
@@ -148,6 +157,7 @@ function GatedNavItem({
   feature,
   collapsed,
   active,
+  badge,
 }: {
   label: string;
   href: string;
@@ -155,6 +165,7 @@ function GatedNavItem({
   feature: Feature;
   collapsed: boolean;
   active: boolean;
+  badge?: number;
 }) {
   const { allowed, loading } = useGate(feature);
 
@@ -174,6 +185,18 @@ function GatedNavItem({
       {!collapsed && <span className="truncate">{label}</span>}
       {!collapsed && !loading && !allowed && (
         <Lock className="w-3 h-3 ml-auto shrink-0" />
+      )}
+      {badge !== undefined && (
+        <span
+          className={cn(
+            "ml-auto shrink-0 min-w-[18px] h-[18px] flex items-center justify-center text-[10px] font-bold border border-border px-1",
+            active && allowed
+              ? "bg-primary-foreground text-primary"
+              : "bg-primary text-primary-foreground",
+          )}
+        >
+          {badge > 99 ? "99+" : badge}
+        </span>
       )}
     </div>
   );
