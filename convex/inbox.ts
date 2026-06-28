@@ -1,5 +1,34 @@
 import { mutation, query } from "./_generated/server";
+import { QueryCtx, MutationCtx } from "./_generated/server";
+import { Id } from "./_generated/dataModel";
 import { v } from "convex/values";
+
+// ─── Auth helpers ─────────────────────────────────────────────────────────────
+
+async function checkOrgMember(
+  db: QueryCtx["db"],
+  clerkOrgId: string,
+  clerkUserId: string,
+): Promise<void> {
+  const member = await db
+    .query("workspaceMembers")
+    .withIndex("by_clerkOrgId_and_clerkUserId", (q) =>
+      q.eq("clerkOrgId", clerkOrgId).eq("clerkUserId", clerkUserId),
+    )
+    .unique();
+  if (!member) throw new Error("Not authorized");
+}
+
+async function requireConversationAccess(
+  ctx: QueryCtx | MutationCtx,
+  conversationId: Id<"conversations">,
+  clerkUserId: string,
+) {
+  const conv = await ctx.db.get(conversationId);
+  if (!conv) throw new Error("Conversation not found");
+  await checkOrgMember(ctx.db, conv.clerkOrgId, clerkUserId);
+  return conv;
+}
 
 // ─── Queries ─────────────────────────────────────────────────────────────────
 
@@ -19,6 +48,7 @@ export const listConversations = query({
     if (!identity) return [];
 
     const clerkUserId = identity.subject;
+    await checkOrgMember(ctx.db, args.clerkOrgId, clerkUserId);
 
     if (args.filter === "all") {
       return await ctx.db
@@ -41,24 +71,31 @@ export const listConversations = query({
     }
 
     if (args.filter === "unassigned") {
-      return await ctx.db
+      const unassigned = await ctx.db
         .query("conversations")
         .withIndex("by_clerkOrgId_and_assignedTo", (q) =>
           q.eq("clerkOrgId", args.clerkOrgId).eq("assignedTo", null),
         )
         .take(50);
+      return unassigned
+        .filter((c) => c.status === "open")
+        .sort((a, b) => b.lastMessageAt - a.lastMessageAt);
     }
 
     if (args.filter === "mine") {
-      return await ctx.db
+      const mine = await ctx.db
         .query("conversations")
         .withIndex("by_clerkOrgId_and_assignedTo", (q) =>
           q.eq("clerkOrgId", args.clerkOrgId).eq("assignedTo", clerkUserId),
         )
         .take(50);
+      return mine
+        .filter((c) => c.status === "open")
+        .sort((a, b) => b.lastMessageAt - a.lastMessageAt);
     }
 
     // unread: fetch all open, then filter against user's view records
+    // Phase 2: capped at 200 view records and 100 conversations; denormalize for scale
     const views = await ctx.db
       .query("conversationViews")
       .withIndex("by_clerkUserId", (q) => q.eq("clerkUserId", clerkUserId))
@@ -83,13 +120,18 @@ export const listConversations = query({
 export const getConversation = query({
   args: { conversationId: v.id("conversations") },
   handler: async (ctx, args) => {
-    return await ctx.db.get(args.conversationId);
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return null;
+    return await requireConversationAccess(ctx, args.conversationId, identity.subject);
   },
 });
 
 export const listMessages = query({
   args: { conversationId: v.id("conversations") },
   handler: async (ctx, args) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return [];
+    await requireConversationAccess(ctx, args.conversationId, identity.subject);
     return await ctx.db
       .query("messages")
       .withIndex("by_conversationId_and_createdAt", (q) =>
@@ -107,7 +149,9 @@ export const getUnreadCount = query({
     if (!identity) return 0;
 
     const clerkUserId = identity.subject;
+    await checkOrgMember(ctx.db, args.clerkOrgId, clerkUserId);
 
+    // Phase 2: capped at 200 view records and 100 conversations; denormalize for scale
     const views = await ctx.db
       .query("conversationViews")
       .withIndex("by_clerkUserId", (q) => q.eq("clerkUserId", clerkUserId))
@@ -141,10 +185,13 @@ export const sendMessage = mutation({
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) throw new Error("Unauthenticated");
 
-    const conversation = await ctx.db.get(args.conversationId);
-    if (!conversation) throw new Error("Conversation not found");
+    const conversation = await requireConversationAccess(ctx, args.conversationId, identity.subject);
     if (conversation.status === "closed")
       throw new Error("Cannot message a closed conversation");
+
+    const trimmed = args.body.trim();
+    if (!trimmed) throw new Error("Message body cannot be empty");
+    if (trimmed.length > 1000) throw new Error("Message body exceeds 1000 characters");
 
     const now = Date.now();
     await ctx.db.insert("messages", {
@@ -153,7 +200,7 @@ export const sendMessage = mutation({
       senderRole: "agent",
       senderClerkId: identity.subject,
       senderName: identity.name ?? identity.email ?? "Agent",
-      body: args.body.trim(),
+      body: trimmed,
       createdAt: now,
     });
 
@@ -169,6 +216,7 @@ export const assignConversation = mutation({
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) throw new Error("Unauthenticated");
+    await requireConversationAccess(ctx, args.conversationId, identity.subject);
     await ctx.db.patch(args.conversationId, { assignedTo: args.assignTo });
   },
 });
@@ -181,6 +229,7 @@ export const setConversationStatus = mutation({
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) throw new Error("Unauthenticated");
+    await requireConversationAccess(ctx, args.conversationId, identity.subject);
     await ctx.db.patch(args.conversationId, { status: args.status });
   },
 });
@@ -192,6 +241,8 @@ export const markConversationViewed = mutation({
     if (!identity) throw new Error("Unauthenticated");
 
     const clerkUserId = identity.subject;
+    await requireConversationAccess(ctx, args.conversationId, clerkUserId);
+
     const existing = await ctx.db
       .query("conversationViews")
       .withIndex("by_conversationId_and_clerkUserId", (q) =>
@@ -241,6 +292,8 @@ export const seedConversation = mutation({
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) throw new Error("Unauthenticated");
+
+    await checkOrgMember(ctx.db, args.clerkOrgId, identity.subject);
 
     const workspace = await ctx.db
       .query("workspaces")
